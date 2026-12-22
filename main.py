@@ -324,6 +324,10 @@ def _on_batch(state, batch):
             _pending[sym] = {"seq": seq, "close": close}
 
     # --- activity floor: keep the ledger turning over in quiet tape ---
+    # Reserve one held slot for a real momentum entry: verified in a
+    # flat-market replay that $250 activity buys otherwise fill all
+    # MAX_HELD slots with zero-momentum names, blocking a 20% top-ranked
+    # entry until a time stop frees a slot 36 bars later.
     if (
         not buys
         and _bars_seen >= ACTIVITY_MIN_BARS
@@ -332,7 +336,7 @@ def _on_batch(state, batch):
         and not in_cooldown
         and not dd_blocked
         and seq - _last_order_seq >= ACTIVITY_GAP_BARS
-        and len(held_after_exits) < MAX_HELD
+        and len(held_after_exits) < MAX_HELD - 1
     ):
         candidates = [
             (r12, sym)
