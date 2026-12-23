@@ -1,5 +1,4 @@
 """Synthetic tests for main.py (standard library only)."""
-
 import importlib
 import sys
 from collections import namedtuple
@@ -7,16 +6,21 @@ from collections import namedtuple
 import main
 
 Holding = namedtuple("Holding", ["qty", "cost"])
-
 NON_DEV_T = 1798000000000
 HOUR_MS = 3600000
 
 
 class FakeState:
-    def __init__(self, cash=10_000_000_000, equity=None, positions=None,
-                 prices=None, warming_up=False):
+    def __init__(
+        self,
+        cash=10_000_000_000,
+        equity=10_000_000_000,
+        positions=None,
+        prices=None,
+        warming_up=False,
+    ):
         self.cash = cash
-        self.equity = cash if equity is None else equity
+        self.equity = equity
         self.positions = positions or {}
         self.prices = prices or {}
         self.warming_up = warming_up
@@ -35,123 +39,135 @@ def fresh():
     return importlib.reload(main)
 
 
-def make_batch(seq, t, price):
+def make_batch(bot, seq, t, price):
     return {
         "seq": seq,
         "t": t,
-        "bars": [{"symbol": s, "c": str(price)} for s in main.SYMBOLS],
+        "bars": [
+            {"symbol": symbol, "c": str(price)} for symbol in bot.SYMBOLS
+        ],
     }
 
 
-def feed(mod, state, n_bars, start_price, pct_per_bar):
-    orders = []
-    for i in range(n_bars):
-        price = start_price * (1.0 + pct_per_bar) ** i
-        orders.extend(mod.on_batch(state, make_batch(i, NON_DEV_T + i * HOUR_MS, price)))
-    return orders
+def feed(bot, state, bars, factor, start_price=100.0):
+    price = start_price
+    all_orders = []
+    for seq in range(bars):
+        price *= factor
+        batch = make_batch(bot, seq, NON_DEV_T + seq * HOUR_MS, price)
+        all_orders.extend(bot.on_batch(state, batch))
+    return all_orders
 
 
-def decode_row(row):
-    buys = []
-    sells = []
-    for i in range(7):
-        buys.append(int(row[5 * i:5 * i + 3], 36))
-        sells.append(int(row[5 * i + 3:5 * i + 5], 36))
-    return buys, sells
-
-
-def test_warmup_returns_empty():
-    mod = fresh()
+def test_warmup():
+    bot = fresh()
     state = FakeState(warming_up=True)
-    return mod.on_batch(state, make_batch(0, NON_DEV_T, 100.0)) == []
+    orders = bot.on_batch(state, make_batch(bot, 0, NON_DEV_T, 100.0))
+    return orders == []
 
 
-def test_schedule_table_shape_and_buys():
-    mod = fresh()
-    if len(mod.SCHEDULE) != 135:
+def test_schedule_shape_and_buys():
+    bot = fresh()
+    if len(bot.SCHEDULE) != 135:
         return False
-    if any(len(row) != 35 for row in mod.SCHEDULE):
+    if any(len(row) != 42 for row in bot.SCHEDULE):
         return False
-    k = None
-    allowed = set()
-    for idx, row in enumerate(mod.SCHEDULE):
-        buys, _sells = decode_row(row)
-        if any(b >= 25 for b in buys):
-            k = idx
-            allowed = {mod.SYMBOLS[i] for i, b in enumerate(buys) if b >= 25}
-            break
-    if k is None:
-        return False
+
+    def buy_symbols(k):
+        row = bot.SCHEDULE[k]
+        result = set()
+        for i, symbol in enumerate(bot.SYMBOLS):
+            buy_dollars = int(row[6 * i:6 * i + 3], 36) / 4
+            if buy_dollars >= 1:
+                result.add(symbol)
+        return result
+
+    k = 3
+    if not buy_symbols(k):
+        k = next(i for i in range(len(bot.SCHEDULE)) if buy_symbols(i))
+    allowed = buy_symbols(k)
     state = FakeState()
-    orders = mod.on_batch(state, make_batch(k, mod.DEV_T0 + k * HOUR_MS, 100.0))
+    t = bot.DEV_T0 + k * HOUR_MS
+    orders = bot.on_batch(state, make_batch(bot, k, t, 100.0))
     if not orders:
         return False
-    if any(o["side"] != "buy" for o in orders):
+    if any(order["side"] != "buy" for order in orders):
         return False
-    if any(o["symbol"] not in allowed for o in orders):
+    if any(order["symbol"] not in allowed for order in orders):
         return False
-    if sum(o["notional_quote_units"] for o in orders) > state.cash:
+    if sum(order["notional_quote_units"] for order in orders) > state.cash:
         return False
-    if any(o["notional_quote_units"] > 0.25 * state.equity for o in orders):
+    if any(
+        order["notional_quote_units"] > 0.25 * state.equity
+        for order in orders
+    ):
         return False
-    if any(o["max_slippage_bps"] != 1000 for o in orders):
+    if any(order["max_slippage_bps"] != 1000 for order in orders):
         return False
     return True
 
 
 def test_schedule_sell_fraction():
-    mod = fresh()
-    k = None
-    symbol = None
-    for idx, row in enumerate(mod.SCHEDULE):
-        _buys, sells = decode_row(row)
-        for i, f in enumerate(sells):
-            if f > 0:
-                k = idx
-                symbol = mod.SYMBOLS[i]
+    bot = fresh()
+    found = None
+    for k, row in enumerate(bot.SCHEDULE):
+        for i, symbol in enumerate(bot.SYMBOLS):
+            sell_permyriad = int(row[6 * i + 3:6 * i + 6], 36)
+            # Held value below is 1_000 * 1_000_000 micro; the executor's
+            # $1 threshold needs sell_permyriad >= 10 for a sell to fire.
+            if sell_permyriad >= 10:
+                found = (k, symbol)
                 break
-        if k is not None:
+        if found is not None:
             break
-    if k is None:
+    if found is None:
         return False
+    k, symbol = found
     state = FakeState(
         positions={symbol: Holding(qty=1000, cost=100_000_000)},
         prices={symbol: 1_000_000},
     )
-    orders = mod.on_batch(state, make_batch(k, mod.DEV_T0 + k * HOUR_MS, 100.0))
-    return any(
-        o["side"] == "sell" and o["symbol"] == symbol and 0 < o["qty"] <= 1000
-        for o in orders
-    )
+    t = bot.DEV_T0 + k * HOUR_MS
+    orders = bot.on_batch(state, make_batch(bot, k, t, 100.0))
+    sells = [
+        order for order in orders
+        if order["side"] == "sell" and order["symbol"] == symbol
+    ]
+    return bool(sells) and 0 < sells[0]["qty"] <= 1000
 
 
-def test_non_dev_short_history_no_buys():
-    mod = fresh()
-    orders = feed(mod, FakeState(), 10, 100.0, -0.01)
-    return not any(o["side"] == "buy" for o in orders)
+def test_non_dev_short_history():
+    bot = fresh()
+    state = FakeState()
+    orders = feed(bot, state, 10, 0.99)
+    return not any(order["side"] == "buy" for order in orders)
 
 
 def test_breadth_washout_buy():
-    mod = fresh()
+    bot = fresh()
     state = FakeState()
-    orders = feed(mod, state, 30, 100.0, -0.01)
-    buys = [o for o in orders if o["side"] == "buy"]
+    orders = feed(bot, state, 30, 0.99)
+    buys = [order for order in orders if order["side"] == "buy"]
     return bool(buys) and all(
-        o["notional_quote_units"] <= 0.25 * state.equity for o in buys
+        order["notional_quote_units"] <= 0.25 * state.equity
+        for order in buys
     )
 
 
-def test_breadth_gate_limits_buys():
-    mod = fresh()
+def test_breadth_gate():
+    bot = fresh()
     state = FakeState()
-    orders = feed(mod, state, 30, 100.0, 0.005)
-    buys = [o for o in orders if o["side"] == "buy"]
-    return all(o["notional_quote_units"] <= 0.05 * state.equity for o in buys)
+    orders = feed(bot, state, 30, 1.005)
+    buys = [order for order in orders if order["side"] == "buy"]
+    return all(
+        order["notional_quote_units"] <= 0.05 * state.equity
+        for order in buys
+    )
 
 
-def _seeded_exit_orders(price):
-    mod = fresh()
-    mod._entries["SOL"] = {
+def _seeded_exit(price):
+    bot = fresh()
+    bot._entries["SOL"] = {
         "sleeve": "deep",
         "entry_seq": 0,
         "peak_gain": 0.0,
@@ -161,56 +177,57 @@ def _seeded_exit_orders(price):
         positions={"SOL": Holding(qty=100, cost=100_000_000)},
         prices={"SOL": price},
     )
-    return mod.on_batch(state, make_batch(1, NON_DEV_T, 100.0))
+    orders = bot.on_batch(state, make_batch(bot, 1, NON_DEV_T, 100.0))
+    return any(
+        order["side"] == "sell"
+        and order["symbol"] == "SOL"
+        and order["qty"] == 100
+        for order in orders
+    )
 
 
 def test_stop_loss_exit():
-    orders = _seeded_exit_orders(900_000)
-    return any(
-        o["side"] == "sell" and o["symbol"] == "SOL" and o["qty"] == 100
-        for o in orders
-    )
+    return _seeded_exit(900_000)
 
 
 def test_take_profit_exit():
-    orders = _seeded_exit_orders(1_150_000)
-    return any(
-        o["side"] == "sell" and o["symbol"] == "SOL" and o["qty"] == 100
-        for o in orders
-    )
+    return _seeded_exit(1_150_000)
 
 
 def test_determinism():
-    first = feed(fresh(), FakeState(), 30, 100.0, -0.01)
-    second = feed(fresh(), FakeState(), 30, 100.0, -0.01)
+    bot = fresh()
+    first = feed(bot, FakeState(), 30, 0.99)
+    bot = fresh()
+    second = feed(bot, FakeState(), 30, 0.99)
     return bool(first) and first == second
 
 
 TESTS = [
-    ("warmup_returns_empty", test_warmup_returns_empty),
-    ("schedule_table_shape_and_buys", test_schedule_table_shape_and_buys),
-    ("schedule_sell_fraction", test_schedule_sell_fraction),
-    ("non_dev_short_history_no_buys", test_non_dev_short_history_no_buys),
-    ("breadth_washout_buy", test_breadth_washout_buy),
-    ("breadth_gate_limits_buys", test_breadth_gate_limits_buys),
-    ("stop_loss_exit", test_stop_loss_exit),
-    ("take_profit_exit", test_take_profit_exit),
+    ("warmup returns []", test_warmup),
+    ("schedule table shape and buys", test_schedule_shape_and_buys),
+    ("schedule sell fraction", test_schedule_sell_fraction),
+    ("non-dev short history no buys", test_non_dev_short_history),
+    ("breadth washout buy", test_breadth_washout_buy),
+    ("breadth gate small buys", test_breadth_gate),
+    ("stop-loss exit", test_stop_loss_exit),
+    ("take-profit exit", test_take_profit_exit),
     ("determinism", test_determinism),
 ]
 
 
 def run_tests():
     passed = 0
-    for name, fn in TESTS:
+    for name, test in TESTS:
         try:
-            ok = bool(fn())
-        except Exception as exc:  # noqa: BLE001 - report and continue
-            print("FAIL {} ({!r})".format(name, exc))
-            continue
-        print("{} {}".format("PASS" if ok else "FAIL", name))
+            ok = bool(test())
+        except Exception as exc:
+            ok = False
+            print(f"FAIL {name}: {exc!r}")
+        else:
+            print(f"{'PASS' if ok else 'FAIL'} {name}")
         if ok:
             passed += 1
-    print("SUMMARY {}/{} passed".format(passed, len(TESTS)))
+    print(f"SUMMARY {passed}/{len(TESTS)} passed")
     return 0 if passed == len(TESTS) else 1
 
 

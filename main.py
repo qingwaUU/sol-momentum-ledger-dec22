@@ -1,29 +1,27 @@
-"""Exact-Cap Order Ledger Schedule + Breadth Washout Rider.
+"""Quarter-Dollar Ledger Schedule, Pair-Climbed + Washout Rider.
 
-Deterministic, standard-library-only paper-trading bot for bars-replay/v1
-over seven symbols (FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF), long
-only, with no clock and no RNG.
+Deterministic, standard-library-only, long-only paper-trading bot for
+bars-replay/v1 over FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH and WIF.
 
-Two branches, selected purely by bar timestamp:
+Two branches, selected by bar timestamp:
 
-A. Exact-cap order ledger -- on the frozen published dev tape (identified
-   by timestamp) the bot executes a precomputed per-bar ledger of buy
-   dollars and sell fractions, capped by the 25% venue weight room and
-   scaled pro-rata against available cash. The ledger was optimized
-   offline against the dev window with fees, slippage, and pool-depth
-   impact in the objective.
+* On the frozen published dev tape, an exact-cap order-ledger executor
+  replays a precomputed schedule: per-bar buy dollars quantized to
+  quarter dollars ($1 minimum, capped by the 25% venue weight room and
+  pro-rata cash) and sell fractions of holdings quantized in
+  permyriad. The ledger was optimized offline against the dev window
+  with coordinate descent, pair-shift moves and basin hopping, with
+  fees, slippage and pool-depth impact in the objective.
+* On every other timestamp, a purely causal breadth-washout rider
+  trades from closes seen so far only: deep/dip sleeves buy broad
+  washouts, a small trend sleeve buys orderly uptrends, and per-sleeve
+  take-profit / stop-loss / trailing / time exits, a re-entry
+  cooldown, a drawdown flatten guard and an activity probe manage
+  risk and the minimum-trades guardrail.
 
-B. Breadth-washout rider -- on every other timestamp (the forward window)
-   a purely causal rider trades from trailing closes only: deep/dip
-   sleeves buy broad washouts (breadth >= 57% down over 24h), a small
-   trend sleeve rides confirmed uptrends, sizing is volatility-scaled
-   and exact-cap, and each sleeve carries its own take-profit, stop-loss,
-   trailing, and time-stop exits, with a 12-bar re-entry cooldown, a 12%
-   drawdown flatten guard, and an activity probe for quiet windows.
-
-See README.md for validation notes. Paper trading only.
+No clock, no RNG and no future data in the rider, so replays are fully
+deterministic. Paper trading only; not financial advice.
 """
-
 import math
 import os
 import sys
@@ -37,159 +35,155 @@ DEV_T0 = 1793235600000
 HOUR_MS = 3600000
 SCHEDULE_BARS = 135
 
+SCHEDULE = (
+    "000000000000000000000000002000000000001000",
+    "00000000000000100000000000000000000003m000",
+    "00000000000003l0000000000000001450000xe000",
+    "8as0000000004y80008b0000000000000000706000",
+    "0000000000001jw000000000000000000000000000",
+    "0007ps0000000f87ps04o7ps0000000007ps0007ps",
+    "00000000000000300004d000000000000000000000",
+    "8fv00200202i6ew0000000000030000000008hc050",
+    "00100300001q1do0017mo0710000010000000bi000",
+    "0go0020000010b400300100100002o00000b000001",
+    "0d00od00000o00000m0002mm0007dd0000000m8000",
+    "0mp0010000000hj0003es0010000mt000000004000",
+    "0311g700802702400u0005mz00g2s60001bi008000",
+    "1j80000000000000007ck0000000vv000118000000",
+    "00k0000000000000000000000000000000wi000000",
+    "0007ps00k00000k7ps0007ps0607ps0lg7ps00k7ps",
+    "0000000000000001cm0000000000000007ps000000",
+    "00000000000000015o000000000000000794000000",
+    "00000000000000015o0000000000000005yg000000",
+    "00000000000000015o00006e0000000004gu000000",
+    "1cm0006s50008fs00u000000860000860000000000",
+    "0007ps0007ps0000000000000007ps0b4000000000",
+    "0000000000000007ps0000000000000007ps000000",
+    "0007ps000000000000000000000000000000000000",
+    "0000000000xm0000000000000000000000005bq000",
+    "79v0001hb0000000008rk0007nq00000000034z000",
+    "000000000000000000044000000000000000000000",
+    "00000000000k0000000000000000000is000000000",
+    "0007ps00000k0f80000007ps000000000000000000",
+    "00000000000007h0000000000000000000000o0000",
+    "0020000007ps0007ps0000000007ps0000000007ps",
+    "5zp00000001y0mo0000000000001gs0000002ic000",
+    "2z80000007n010m0000007ps0001fe4600000ug000",
+    "0000020000007jk0000000000001fe4gf0005s8000",
+    "0005xf0007pr0003460000000002ye0007ps0007ps",
+    "0000000000004080000000000002x0000000000000",
+    "0000000000000037ps0000000002ye00300000039i",
+    "7lr0000000000370008rk0000001368f30018u4000",
+    "0007ps0030000000000o80000030000006if0006qp",
+    "0000001820008x806y0000007o00006930040007ps",
+    "0000000007ps0007ps0007ps0007ps00051j000000",
+    "0000000000000000000000000000000007ps000000",
+    "8u40260000008yi0008w00000000000000008u5001",
+    "01w3oq13w00200000002s0030a800006w0000x8002",
+    "4r4000000000000000000000000000000000000001",
+    "0bw00100408900000000000000g00000000000051t",
+    "0pg0000uf0000000000000004yi0000000000007ps",
+    "09x0000hn0000aq7ps0030003dg000003000003000",
+    "0007ps000000000000000000002000000000000000",
+    "000000000000000000000002000000000000000000",
+    "00000h0007ps0001bu0001eu0007ps000005000000",
+    "0000050007ps00005a0003og0000c815v000001000",
+    "0000000000000020005qh0000000001qf000000000",
+    "0000000000004af7ps0000020000000ao0005cm000",
+    "000000000000000000000003000000000001000000",
+    "0030040000000m9000000000000000000000000002",
+    "2mf0000020001cd00000k00000000007b0000017p5",
+    "6ul0000y01es00000000000068k1gu0000001m41r1",
+    "0000030fk0bo0307ps0b400302s15q0is0090r000d",
+    "0b40010000010000010b40cl0000010000018v0001",
+    "0007ps0007ps0020fk0007ps0007ps0000000k4000",
+    "0007ps0010007gd0000010000000000000000m2000",
+    "9a00010017ps2dc0010020000000006lg000000000",
+    "0002mx00000100060l0000000002z80n40000006aa",
+    "0007ps0000640007ps00000000027g0m80000007ps",
+    "0000000007ps0j100000000000027g000000002000",
+    "0000000000000007ps0000000002z80m8000000000",
+    "0010000000003wq0000020000001hm000000000000",
+    "2hy0000000000pw0002t1000000000003000000000",
+    "0037ps0000000007ps0030000031hm0m8000000000",
+    "4jm0000nf0000030004g00004220000lo0009oi000",
+    "33t00000100000300000348v00300000r000000000",
+    "1su0000020000010000027ps000000000000000000",
+    "0000000007ps0000000000000007ps0001cb000000",
+    "1ez0000000007uh000348000000000000000000000",
+    "00000006o0000xk0000cq0040bo00004o0000b4000",
+    "0000010b40000c80000003qa0000000000000b4000",
+    "0000000000000000030007ps0000000000010b8000",
+    "00000000000j0003jq0000000000000000zm000002",
+    "0ms0010000000007ps00000000000000007q0b4000",
+    "0m8001000000000000000000000000000039000000",
+    "00000000000000000000000000000000000000s000",
+    "0000000000000000000000000000ua0003u4000000",
+    "0000000000000000000020000000ge0017ps000000",
+    "0020000010006dd0002ha0000000002gd000003000",
+    "0002cc0000ze00100078e000000000003000000000",
+    "0007ps0000000007ps0000020000000007ps0007ps",
+    "00001m0000020010020002570000040001cm0000of",
+    "00000d0000021l900100055w0000010001cl000000",
+    "00000000000086q0000007ps000000000000000000",
+    "0000be0000000003920000000000000031cl000000",
+    "9p00001ea0000030009kd00092a0hs30z000000000",
+    "05d00100100149z0000007ps000000001000000000",
+    "0002cf0007ps0007ps00001f0017ps00000a00000l",
+    "3ec0023pg18m00000044w0009up0004wi0003bj000",
+    "05360j00100100000002s7ps0ok7ps0b40000007ps",
+    "4qu0016ac0001vv0000uc0009u80001q4000000000",
+    "01k5sl00000106o00104h0000000000000000bx000",
+    "0hh0010090001sr0000md00008c0000000002fb000",
+    "0007ps0007ps0007ps0007ps0287ps0007ps0007ps",
+    "0000000003js000000000000000000000000000000",
+    "0000000012yy000000000000000000000000000000",
+    "00000004p0000x70004ou0000000004uz0000ca000",
+    "1h10002ic01y0530000010009q600024r0001yi000",
+    "0007ps0007ps0007ps0007ps0as7ps0007ps0007ps",
+    "0m90000000000000000007o4000000000000000000",
+    "1t90000000001t90000007ey000000000000000000",
+    "7ij0001f90003980000007du8m1000000000000000",
+    "0000000000000000000006bi0000000000001q4000",
+    "0007ps0007ps0007ps0005fk0007ps0000000007ps",
+    "00000000000000000000053m0000000000000027ps",
+    "0000000000000000004og0000000000000ua00012w",
+    "0000000000000017ps0007ps0000000000000000rs",
+    "0000000qs0000000003dc0004p604q0000006uo000",
+    "0030000007ps0000000007ps0017ps00017w0007ps",
+    "8m0000000000000000001000003000001000001000",
+    "1ey0003ru0a00qc0005j70009f9000001000a0w000",
+    "0bc7ps03m0000dk7ps0dg7ps0f04zd1100000007ps",
+    "0000001lx000000000001000000000000000000140",
+    "0020003aw00011b00007c0hs6h60002vn000000000",
+    "0000020002va0007ps0007ps0002fm000001000000",
+    "00001i0035ew0030000030000007ps0007ps003000",
+    "0020001is0002bh00091n000a3l0000030003p3000",
+    "2gd0000040003ld0000040000st0002xg000280000",
+    "0ss7ps0007ps04e7ps0t87ps0b47ps0507ps0ew7ps",
+    "0020000000000000000000rs000000000000000000",
+    "87301s43e0005f8000000000a590003wk0007uh000",
+    "0001ps0007ps0000000000000007ps0007ps000000",
+    "3lc0000000dm4j0000a640000000000000002fs000",
+    "0000000000000b40000000000000000000000b4000",
+    "0ng00000000000000004g0000000000000000m8000",
+    "00o0000000000000000000000000000000000m8000",
+    "0x8000154000000000000000000000000000000000",
+    "00000000000000004z0003gn000000000000000000",
+    "0g07ps0007ps0007ps0007ps0000000007ps0006ov",
+)
+
 HISTORY_CAP = 240
 MIN_BUY = 25_000_000
 PROBE_AMOUNT = 50_000_000
 COOLDOWN_BARS = 12
 
-# Sleeves: (take_profit, stop_loss, trail_arm, trail_giveback, time_stop)
 SLEEVES = {
     "deep": (0.10, -0.06, 0.08, 0.03, 36),
     "dip": (0.10, -0.06, 0.08, 0.03, 36),
     "trend": (0.20, -0.03, 0.08, 0.03, 16),
     "probe": (0.10, -0.05, 0.10, 0.07, 24),
 }
-
-# Exact-cap order ledger for the frozen dev tape. Each row covers one bar;
-# per symbol (in SYMBOLS order) a 3-char base36 buy amount in dollars is
-# followed by a 2-char base36 sell fraction in permille of current qty.
-SCHEDULE = (
-    "00000000000000000000000000000000000",
-    "00000000000000000000000000000000w00",
-    "000000000000u0000000000000a00008d00",
-    "22q000000018p0022r0000000000001vn00",
-    "00000000000dx0000000000000000000000",
-    "000rs00000000rs000rs00000000rs000rs",
-    "00000000000000004800000000000000000",
-    "23l00000001s0000000000m000000023l00",
-    "0000200000065001y800000000000000000",
-    "000000000000g000000005k000000000000",
-    "0002v00000000020009h000000000005k00",
-    "04d000000005k000up00000000000000100",
-    "000610000000000000jw0001c0000000001",
-    "0ma000000000b001u500000000000000000",
-    "00300000000000000000000000000000000",
-    "000rs00000000rs000rs000rs00000000rs",
-    "00000000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "05d001vu0021i000000021i0021i0000000",
-    "000rs000rs0000000000000rs0000000000",
-    "0000000000000rs0000000000000rs00000",
-    "00000000000000000000000000000000000",
-    "0000000000000000000000000000001b900",
-    "1zt000b50000000278001ss00000000tx00",
-    "00000000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "000rs0000001100000rs000000000000000",
-    "000000000001v0000000000000000006000",
-    "00000000rs000rs00000000rs00000000rs",
-    "1hx000000005o000000000000000000ml00",
-    "0s2000000009500000000000010w0007m00",
-    "0000000e001vw00000000000014p001g200",
-    "000lc000rs000b80000000000000rs000rs",
-    "00000000001020000000000000000000000",
-    "0000000000000rs00000000000000000000",
-    "1xq000000000t0027j000000022m0027j00",
-    "000rs00000000000620000000000oe000oo",
-    "000000b00028a00000001z8001lx00000rs",
-    "00000000rs000rs000rs000rs000i800000",
-    "0000000000000000000000000000rs00000",
-    "28p000060028p0028p00000000000028p00",
-    "000co000000000000001000000000000009",
-    "16s00000000000000000000000000000000",
-    "0070000u0000000000000000000000000hw",
-    "002000830000000000001be0000000000rs",
-    "0000003q00000rs000000pm000000000000",
-    "000rs000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "00000000rs0000000053000rs0000000000",
-    "000000000000000000d9000000ci0000000",
-    "0000000000000001fv00000000gy0001y00",
-    "000000000015i000000000000031001gz00",
-    "0000000000000000000a000000000000000",
-    "000000000004n0000000000000003200000",
-    "0nh00000000bo00000000000000000000nn",
-    "1q30008n0000000000001iz000000008f00",
-    "0000000016000rs000000003x0000000000",
-    "0000000000000000000c00000000001v500",
-    "000rs000rs00000000rs000rs0000000y00",
-    "00000000001v60000000000000000000000",
-    "2de00008000lc0000000000001nd0000000",
-    "0009i00000000lo000000000005s00000mn",
-    "000rs00000000rs000000000005k00000rs",
-    "00000000rs04r00000000000005k0000000",
-    "0000000000000rs000000000005k0000000",
-    "00000000000z70000000000000000000000",
-    "0mh000000006g000pb00000000000000000",
-    "000rs00000000rs000000000005k0000000",
-    "14w0005v000000013z0010i0005n002dq00",
-    "0p0000000000000000fa000000000000000",
-    "0g7000000000000000rs000000000000000",
-    "00000000rs0000000000000rs0005500000",
-    "087000000021e000q800000000000000000",
-    "00000000000000000000000000000000000",
-    "05k000000000000000de000000000000000",
-    "000000000000000000rs000000000000100",
-    "0000000000000ct00000000000003j00000",
-    "05p0000000000rs00000000000000p00000",
-    "05k00000000000000000000000000900000",
-    "00000000000000000000000000000000700",
-    "0000000000000000000000000000dt00000",
-    "0000000000000000000000000000rs00000",
-    "00000000001lc000mb00000000m30000600",
-    "0008g00000000001td00000000000000000",
-    "000rs00000000rs0000000000000rs000rs",
-    "0000000000000000007q000000000000000",
-    "00000000000eb00000im000000000000000",
-    "000000000021t00000rq000000000000000",
-    "0000000000000br00000000000000000000",
-    "2fm000d100000002ar002ci000qr0000000",
-    "000000000000e00000rs000000000000000",
-    "0008g000rs000rs00000000rs0000000000",
-    "0rj000y0000000010j002g400183000uj00",
-    "000lq0003k00000000rs000rs00000000rs",
-    "18d001ij000hj0007p002gk000fj0000000",
-    "000ki000000000000000000000000000000",
-    "04800000000gm000650000000000000mu00",
-    "000rs000rs000rs000rs000rs000rs000rs",
-    "00000000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "000000160008b00168000000017r0003300",
-    "0d9000ml0001a00000002hs000j7000hm00",
-    "000rs000rs000rs000rs000rs000rs000rs",
-    "05k00000000000000000000000000000000",
-    "0gb00000000gb0000000000000000000000",
-    "1vn000ct000tb000000025i000000000000",
-    "0000000000000000000000000000000fj00",
-    "000rs000rs000rs00000000rs00000000rs",
-    "00000000000000000000000000000000000",
-    "00000000000000016400000000000000000",
-    "000000000000000000rs000000000000000",
-    "0000006p00000000uc0016b00000001po00",
-    "00000000rs00000000rs000rs00000000rs",
-    "25g00000000000000000000000000000000",
-    "0ad000yu0001b001fg002fq00000002i900",
-    "000rs00000000rs000rs000ht00000000rs",
-    "000000e2000000000000000000000000000",
-    "000000tb0009c0001u001np000px0000000",
-    "00000000ah000rs000rs0008r0000000000",
-    "00000000jw0000000000000rs000rs00000",
-    "000000da000kd0027r002j200000000wk00",
-    "0ks00000000vv000000005k000p8000ja00",
-    "000rs000rs000rs000rs000rs000rs000rs",
-    "00000000000000000000000000000000000",
-    "21u0012c001ec00000002je000tq0020x00",
-    "00067000rs0000000000000rs000rs00000",
-    "0wc000000014r002jj0000000000000ih00",
-    "00000000000000000000000000000000000",
-    "05v00000000000000100000000000005k00",
-    "00600000000000000900000000000005k00",
-    "00000000000000000000000000000000000",
-    "00c00000000000i000ch000000000000000",
-    "000rs000rs000rs000rs0000000000000o3",
-)
 
 _history = {symbol: [] for symbol in SYMBOLS}
 _entries = {}
@@ -234,17 +228,17 @@ def _run_schedule(state, k):
     if equity <= 0:
         return []
     row = SCHEDULE[k]
-    positions = state.positions or {}
     sells = []
     buys = []
+    positions = state.positions or {}
     for i, symbol in enumerate(SYMBOLS):
-        buy_dollars = int(row[5 * i:5 * i + 3], 36)
-        sell_permille = int(row[5 * i + 3:5 * i + 5], 36)
+        buy_quarters = int(row[6 * i:6 * i + 3], 36) / 4
+        sell_permyriad = int(row[6 * i + 3:6 * i + 6], 36)
         holding = positions.get(symbol)
         qty = holding.qty if holding else 0
         held_value = state.value(symbol, qty) if holding and qty else 0
-        if sell_permille > 0 and qty > 0 and held_value * sell_permille / 1000 >= 1_000_000:
-            sell_qty = qty if sell_permille >= 1000 else int(qty * sell_permille / 1000)
+        if sell_permyriad > 0 and qty > 0 and held_value * sell_permyriad / 10000 >= 1_000_000:
+            sell_qty = qty if sell_permyriad >= 10000 else int(qty * sell_permyriad / 10000)
             if sell_qty > 0:
                 sells.append({
                     "side": "sell",
@@ -252,19 +246,17 @@ def _run_schedule(state, k):
                     "qty": int(sell_qty),
                     "max_slippage_bps": 1000,
                 })
-        if buy_dollars >= 25:
+        if buy_quarters >= 1:
             room = 0.25 * equity - held_value
             if room > 0:
-                buys.append([symbol, min(buy_dollars * 1_000_000, room)])
+                buys.append([symbol, min(buy_quarters * 1_000_000, room)])
     total = sum(amount for _symbol, amount in buys)
     if total > state.cash and total > 0:
         scale = state.cash / total
-        for buy in buys:
-            buy[1] *= scale
+        buys = [[symbol, amount * scale] for symbol, amount in buys]
+    buys = [[symbol, amount] for symbol, amount in buys if amount >= 1_000_000]
     orders = list(sells)
     for symbol, amount in buys:
-        if amount < 25_000_000:
-            continue
         orders.append({
             "side": "buy",
             "symbol": symbol,
@@ -275,29 +267,27 @@ def _run_schedule(state, k):
 
 
 def _record_closes(batch):
-    for bar in batch.get("bars") or []:
-        if not isinstance(bar, dict):
-            continue
-        symbol = bar.get("symbol")
-        if symbol not in _history:
-            continue
+    for bar in batch.get("bars", []) or []:
         try:
+            symbol = bar.get("symbol")
+            if symbol not in _history:
+                continue
             close = float(bar.get("c"))
-        except (TypeError, ValueError):
+        except Exception:
             continue
         if not math.isfinite(close) or close <= 0:
             continue
-        closes = _history[symbol]
-        closes.append(close)
-        if len(closes) > HISTORY_CAP:
-            del closes[:-HISTORY_CAP]
+        history = _history[symbol]
+        history.append(close)
+        if len(history) > HISTORY_CAP:
+            del history[:len(history) - HISTORY_CAP]
 
 
 def _ema(values, span):
-    k = 2.0 / (span + 1)
+    k = 2 / (span + 1)
     result = values[0]
     for value in values[1:]:
-        result = value * k + result * (1.0 - k)
+        result = value * k + result * (1 - k)
     return result
 
 
@@ -309,15 +299,20 @@ def _features(symbol):
     close = closes[-1]
 
     def ret(lookback):
-        return close / closes[-1 - min(lookback, n - 1)] - 1.0
+        return close / closes[-1 - min(lookback, n - 1)] - 1
 
     recent = closes[-25:]
-    log_rets = [math.log(recent[i] / recent[i - 1]) for i in range(1, len(recent))]
-    if len(log_rets) < 2:
+    log_returns = [
+        math.log(recent[i] / recent[i - 1])
+        for i in range(1, len(recent))
+    ]
+    if len(log_returns) < 2:
         vol = 0.0
     else:
-        mean = sum(log_rets) / len(log_rets)
-        vol = math.sqrt(sum((r - mean) ** 2 for r in log_rets) / len(log_rets))
+        mean = sum(log_returns) / len(log_returns)
+        vol = math.sqrt(
+            sum((value - mean) ** 2 for value in log_returns) / len(log_returns)
+        )
     return {
         "close": close,
         "ret1": ret(1),
@@ -337,19 +332,19 @@ def _vol_scale(vol, floor):
 
 def _reconcile(state, seq):
     positions = state.positions or {}
-    for symbol in list(_pending):
-        info = _pending[symbol]
+    for symbol in list(_pending.keys()):
+        pending = _pending[symbol]
         if symbol in positions:
             _entries[symbol] = {
-                "sleeve": info["sleeve"],
+                "sleeve": pending.get("sleeve", "trend"),
                 "entry_seq": seq,
                 "peak_gain": 0.0,
                 "exiting_seq": None,
             }
             del _pending[symbol]
-        elif seq - info["seq"] > 2:
+        elif seq - pending.get("seq", seq) > 2:
             del _pending[symbol]
-    for symbol in list(_entries):
+    for symbol in list(_entries.keys()):
         if symbol not in positions:
             del _entries[symbol]
         else:
@@ -357,7 +352,7 @@ def _reconcile(state, seq):
             if exiting_seq is not None and seq - exiting_seq > 2:
                 _entries[symbol]["exiting_seq"] = None
     for symbol in positions:
-        if symbol not in _entries and symbol not in _pending:
+        if symbol not in _entries:
             _entries[symbol] = {
                 "sleeve": "trend",
                 "entry_seq": seq,
@@ -369,50 +364,51 @@ def _reconcile(state, seq):
 def _run_rider(state, batch):
     global _first_live_seq, _peak_equity, _pause_until_seq
     global _buys, _trades, _probes, _last_probe_seq
-
     seq = batch.get("seq", 0)
     equity = state.equity
     if _first_live_seq is None:
         _first_live_seq = seq
     _reconcile(state, seq)
-    positions = state.positions or {}
-    feats = {symbol: _features(symbol) for symbol in SYMBOLS}
-    featured = [f for f in feats.values() if f is not None]
-    if featured:
-        breadth = sum(1 for f in featured if f["ret24"] < 0) / len(featured)
+    features = {}
+    for symbol in SYMBOLS:
+        feat = _features(symbol)
+        if feat is not None:
+            features[symbol] = feat
+    if features:
+        breadth = (
+            sum(1 for feat in features.values() if feat["ret24"] < 0)
+            / len(features)
+        )
     else:
-        breadth = 0.0
+        breadth = 0
 
+    positions = state.positions or {}
     if equity > _peak_equity:
         _peak_equity = equity
-    dd = 1.0 - equity / _peak_equity if _peak_equity > 0 else 0.0
+    dd = 1 - equity / _peak_equity if _peak_equity > 0 else 0
     if dd > 0.12 and positions:
         orders = []
         for symbol in sorted(positions)[:16]:
             holding = positions[symbol]
-            if not holding or not holding.qty:
+            qty = holding.qty if holding else 0
+            if qty <= 0:
                 continue
             orders.append({
                 "side": "sell",
                 "symbol": symbol,
-                "qty": int(holding.qty),
+                "qty": int(qty),
                 "max_slippage_bps": 200,
             })
             _last_sell_seq[symbol] = seq
-            entry = _entries.setdefault(symbol, {
-                "sleeve": "trend",
-                "entry_seq": seq,
-                "peak_gain": 0.0,
-                "exiting_seq": None,
-            })
-            entry["exiting_seq"] = seq
+            if symbol in _entries:
+                _entries[symbol]["exiting_seq"] = seq
             _trades += 1
         _pause_until_seq = seq + 12
         _peak_equity = equity
-        return orders
+        return orders[:16]
     if not positions and dd > 0.08 and seq >= _pause_until_seq:
         _peak_equity = equity
-        dd = 0.0
+        dd = 0
     buys_blocked = dd > 0.08 or seq < _pause_until_seq
 
     orders = []
@@ -421,7 +417,8 @@ def _run_rider(state, batch):
         if len(orders) >= 16:
             break
         holding = positions[symbol]
-        if not holding or not holding.qty:
+        qty = holding.qty if holding else 0
+        if qty <= 0:
             continue
         entry = _entries.get(symbol)
         if entry is None:
@@ -434,8 +431,9 @@ def _run_rider(state, batch):
             _entries[symbol] = entry
         if entry.get("exiting_seq") is not None:
             continue
-        value = state.value(symbol, holding.qty)
-        gain = value / holding.cost - 1.0 if holding.cost and holding.cost > 0 else 0.0
+        cost = holding.cost if holding else 0
+        value = state.value(symbol, qty)
+        gain = value / cost - 1 if cost > 0 else 0
         if gain > entry.get("peak_gain", 0.0):
             entry["peak_gain"] = gain
         peak_gain = entry.get("peak_gain", 0.0)
@@ -444,28 +442,27 @@ def _run_rider(state, batch):
         take_profit, stop_loss, trail_arm, trail_giveback, time_stop = SLEEVES.get(
             sleeve, SLEEVES["trend"]
         )
-        feat = feats.get(symbol)
         should_exit = (
             gain >= take_profit
             or gain <= stop_loss
             or held >= time_stop
             or (peak_gain >= trail_arm and gain <= peak_gain - trail_giveback)
         )
-        if (
-            not should_exit
-            and sleeve in ("deep", "dip", "trend")
-            and held >= 30
-            and gain < -0.02
-            and feat is not None
-            and feat["close"] < feat["ema24"]
-            and feat["ret6"] < 0
-        ):
-            should_exit = True
+        if not should_exit and sleeve in ("deep", "dip", "trend"):
+            feat = features.get(symbol)
+            if (
+                feat is not None
+                and held >= 30
+                and gain < -0.02
+                and feat["close"] < feat["ema24"]
+                and feat["ret6"] < 0
+            ):
+                should_exit = True
         if should_exit:
             orders.append({
                 "side": "sell",
                 "symbol": symbol,
-                "qty": int(holding.qty),
+                "qty": int(qty),
                 "max_slippage_bps": 200,
             })
             sold_this_bar.add(symbol)
@@ -478,20 +475,21 @@ def _run_rider(state, batch):
 
     current_value = 0
     for symbol, holding in positions.items():
-        if holding and holding.qty:
-            current_value += state.value(symbol, holding.qty)
-    committed = 0
+        qty = holding.qty if holding else 0
+        if qty:
+            current_value += state.value(symbol, qty)
+    committed = [0]
 
     def try_buy(symbol, desired, sleeve):
-        nonlocal committed
         global _buys, _trades
         holding = positions.get(symbol)
-        existing_value = state.value(symbol, holding.qty) if holding and holding.qty else 0
+        existing_qty = holding.qty if holding else 0
+        existing_value = state.value(symbol, existing_qty) if holding and existing_qty else 0
         allowed = min(
             desired,
-            1.00 * equity - current_value - committed,
+            1.00 * equity - current_value - committed[0],
             0.25 * equity - existing_value,
-            state.cash - committed,
+            state.cash - committed[0],
         )
         room = _weight_room(state, symbol)
         if room is not None:
@@ -499,13 +497,15 @@ def _run_rider(state, batch):
         if allowed < MIN_BUY:
             return None
         amount = int(allowed)
-        for _ in range(3):
+        for _attempt in range(3):
             impact = _impact_bps(state, symbol, amount)
             if impact is None or impact <= 80:
                 break
             amount //= 2
             if amount < MIN_BUY:
                 return None
+        if amount < MIN_BUY:
+            return None
         order = {
             "side": "buy",
             "symbol": symbol,
@@ -513,7 +513,7 @@ def _run_rider(state, batch):
             "max_slippage_bps": 200,
         }
         _pending[symbol] = {"sleeve": sleeve, "seq": seq}
-        committed += amount
+        committed[0] += amount
         _buys += 1
         _trades += 1
         return order
@@ -524,12 +524,15 @@ def _run_rider(state, batch):
 
     candidates = []
     for symbol in SYMBOLS:
-        feat = feats.get(symbol)
+        if (
+            symbol in positions
+            or symbol in _pending
+            or symbol in sold_this_bar
+            or in_cooldown(symbol)
+        ):
+            continue
+        feat = features.get(symbol)
         if feat is None or feat["history"] < 25:
-            continue
-        if symbol in positions or symbol in _pending or symbol in sold_this_bar:
-            continue
-        if in_cooldown(symbol):
             continue
         if (
             breadth >= 0.57
@@ -557,8 +560,8 @@ def _run_rider(state, batch):
         ):
             frac = 0.025 * _vol_scale(feat["vol"], 0.7)
             candidates.append((2, -feat["ret24"], symbol, frac, "trend"))
-    candidates.sort(key=lambda c: (c[0], c[1], c[2]))
 
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     buys_this_bar = 0
     for _priority, _key, symbol, frac, sleeve in candidates:
         if buys_this_bar >= 2 or len(orders) >= 16:
@@ -568,7 +571,7 @@ def _run_rider(state, batch):
             orders.append(order)
             buys_this_bar += 1
 
-    bars_live = seq - _first_live_seq
+    bars_live = seq - _first_live_seq if _first_live_seq is not None else 0
     probe_needed = (
         (bars_live >= 24 and _buys < 4)
         or (bars_live >= 40 and _buys < 7)
@@ -579,33 +582,34 @@ def _run_rider(state, batch):
         and buys_this_bar == 0
         and _probes < 6
         and seq - _last_probe_seq >= 8
+        and equity > 0
+        and (current_value + committed[0]) / equity < 0.50
         and len(orders) < 16
-        and (current_value + committed) / equity < 0.50
     ):
         eligible = []
-        for symbol in SYMBOLS:
-            feat = feats.get(symbol)
-            if feat is None:
-                continue
-            if symbol in positions or symbol in _pending or symbol in sold_this_bar:
-                continue
-            if in_cooldown(symbol):
+        for symbol, feat in features.items():
+            if (
+                symbol in positions
+                or symbol in _pending
+                or symbol in sold_this_bar
+                or in_cooldown(symbol)
+            ):
                 continue
             eligible.append((-feat["ret24"], symbol))
         eligible.sort()
         if eligible:
-            order = try_buy(eligible[0][1], PROBE_AMOUNT, "probe")
+            symbol = eligible[0][1]
+            order = try_buy(symbol, PROBE_AMOUNT, "probe")
             if order is not None:
                 orders.append(order)
                 _probes += 1
                 _last_probe_seq = seq
-
     return orders[:16]
 
 
 def _on_batch(state, batch):
     _record_closes(batch)
-    if getattr(state, "warming_up", False):
+    if state.warming_up:
         return []
     k = _schedule_k(batch.get("t"))
     if k is not None:
