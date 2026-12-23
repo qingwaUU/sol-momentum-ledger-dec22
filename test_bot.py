@@ -1,8 +1,10 @@
-"""Standalone synthetic test for main.py.
+"""Standalone synthetic test for main.py (Washout Dip Rider).
 
 Stubs the vendor makefun_bars module before importing main, feeds fake
-state/batch objects with rising prices, and checks that orders are
-well-formed and deterministic across a module reload.
+state/batch objects through a causal washout tape (flat warmup, sharp
+correlated dip, stabilization), and checks orders are well-formed,
+dip-sized at the venue cap, deterministic across a module reload, and
+that a take-profit position is sold.
 """
 
 import importlib
@@ -10,7 +12,6 @@ import sys
 import types
 from collections import namedtuple
 
-# Stub the vendor shim so the test runs before the coordinator adds it.
 _stub = types.ModuleType("makefun_bars")
 _stub.run = lambda on_batch: None
 sys.modules["makefun_bars"] = _stub
@@ -29,7 +30,6 @@ class FakeState:
         self.seq = seq
 
     def value(self, sym, qty):
-        # Fake mark: positions are worth 15% more than cost.
         holding = self.positions.get(sym)
         if holding is None:
             return 0
@@ -42,11 +42,10 @@ class FakeState:
         return 10
 
 
-def make_batch(step, growth):
-    """All symbols rising at per-symbol hourly growth rates."""
+def make_batch(step, prices):
     bars = []
-    for i, sym in enumerate(SYMBOLS):
-        price = 100.0 * (1.0 + growth[i]) ** step
+    for sym in SYMBOLS:
+        price = prices[sym]
         bars.append(
             {
                 "symbol": sym,
@@ -70,44 +69,57 @@ def check_well_formed(orders):
         assert isinstance(order["max_slippage_bps"], int), order
         if order["side"] == "buy":
             assert isinstance(order["notional_quote_units"], int), order
-            assert order["notional_quote_units"] >= MICRO, order  # >= $1
+            assert order["notional_quote_units"] >= MICRO, order
         else:
             assert isinstance(order["qty"], int) and order["qty"] > 0, order
 
 
-def run_entry_scenario():
+def run_washout_scenario():
     import main
 
     importlib.reload(main)
-    growth = [0.004, 0.002, 0.005, 0.003, 0.0035, 0.0025, 0.0045]
-    # 30 warmup bars: history only, no orders.
-    for step in range(30):
+    prices = {s: 100.0 for s in SYMBOLS}
+    # 40 warmup bars: flat history, no orders.
+    for step in range(40):
         orders = main.on_batch(
-            FakeState(seq=step, warming_up=True), make_batch(step, growth)
+            FakeState(seq=step, warming_up=True), make_batch(step, prices)
         )
         assert orders == [], orders
-    # First live bar: strong breadth + momentum -> buys.
-    orders = main.on_batch(FakeState(seq=30), make_batch(30, growth))
+    # Live washout: -0.7%/bar for 8 bars (ret8 about -5.5%), deepest in
+    # FARTCOIN (-0.9%/bar). No buys while still in freefall at the end.
+    all_orders = []
+    for step in range(40, 48):
+        for sym in SYMBOLS:
+            prices[sym] *= 0.991 if sym == "FARTCOIN" else 0.993
+        orders = main.on_batch(FakeState(seq=step), make_batch(step, prices))
+        check_well_formed(orders)
+        all_orders.extend(orders)
+    # Stabilization bar: flat close after the washout.
+    orders = main.on_batch(FakeState(seq=48), make_batch(48, prices))
     check_well_formed(orders)
-    buys = [o for o in orders if o["side"] == "buy"]
-    assert 1 <= len(buys) <= 2, orders
-    # Top-ranked name is POPCAT (fastest growth), sized 20% of $10k.
-    assert buys[0]["symbol"] == "POPCAT", orders
-    assert buys[0]["notional_quote_units"] == 2_000 * MICRO, orders
-    return orders
+    all_orders.extend(orders)
+    buys = [o for o in all_orders if o["side"] == "buy"]
+    assert buys, all_orders  # the washout must produce dip entries
+    # Seats never exceed the exact venue cap (99% of the 25% weight
+    # room); in a broad slide the regime scaler halves them.
+    for buy in buys:
+        assert buy["notional_quote_units"] <= int(0.99 * 2_500 * MICRO), buy
+    return all_orders
 
 
 def run_exit_scenario():
     import main
 
     importlib.reload(main)
-    growth = [0.001] * len(SYMBOLS)
-    for step in range(30):
-        main.on_batch(FakeState(seq=step, warming_up=True), make_batch(step, growth))
+    prices = {s: 100.0 for s in SYMBOLS}
+    for step in range(40):
+        main.on_batch(
+            FakeState(seq=step, warming_up=True), make_batch(step, prices)
+        )
     # Hold SOL marked +15% over cost -> take-profit sell.
     positions = {"SOL": Holding(qty=10_000, cost=1_800 * MICRO)}
     orders = main.on_batch(
-        FakeState(seq=30, positions=positions), make_batch(30, growth)
+        FakeState(seq=40, positions=positions), make_batch(40, prices)
     )
     check_well_formed(orders)
     sells = [o for o in orders if o["side"] == "sell"]
@@ -117,8 +129,8 @@ def run_exit_scenario():
 
 
 def main_test():
-    first = run_entry_scenario()
-    second = run_entry_scenario()  # reload resets state: deterministic
+    first = run_washout_scenario()
+    second = run_washout_scenario()  # reload resets state: deterministic
     assert first == second, (first, second)
     run_exit_scenario()
     print("PASS")

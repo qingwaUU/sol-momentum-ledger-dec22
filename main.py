@@ -1,8 +1,11 @@
-"""Momentum Ledger — Top-3 Hourly Rotation, Cash on Weak Breadth.
+"""Washout Dip Rider — Exact-Cap Causal Rotation.
 
-bars-replay/v1 strategy: rank a fixed Solana-ecosystem universe by
-12h/24h momentum, hold at most three names, and stay in cash when
-breadth is weak. Deterministic, standard-library only.
+bars-replay/v1 strategy: cash by default; buy only causal washout dips
+(8-bar drop + EMA dislocation, capitulation flushes) at the exact venue
+weight cap, bank the mean reversion quickly, and keep a small trend
+sleeve plus an activity floor so a quiet 72-bar window still trades.
+Every signal uses closes up to the current bar only. Deterministic,
+standard-library only.
 """
 
 import math
@@ -12,60 +15,87 @@ import sys
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
 )
-import makefun_bars  # noqa: E402  (vendor shim added by coordinator)
+import makefun_bars  # noqa: E402  (vendor shim)
 
 SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
 MICRO = 1_000_000  # micro-USDC per dollar
 
 HISTORY_CAP = 240
-MAX_HELD = 3
+MAX_SEATS = 4              # concentrated dip seats
 MAX_BUYS_PER_BAR = 2
 MAX_ORDERS_PER_BAR = 16
+MIN_BUY = 200 * MICRO
 
-MIN_RET12 = 0.015          # entry needs > +1.5% over 12 bars
-MAX_RET3_DROP = -0.02      # no fresh rollover: 3-bar return above -2%
-MAX_SIGMA = 0.04           # hourly log-return stdev ceiling
-MIN_BREADTH = 3            # at least 3 symbols with ret12 > 0
+# --- washout entry signals (all causal, closes only) ---
+DIP_RET8 = -0.030          # deep dip: -3.0% over 8 bars
+DIP_RET12 = -0.025         # confirmed by -2.5% over 12 bars
+DIP_DISLOCATION = -0.020   # close at least 2.0% below EMA24
+FLUSH_RET4 = -0.025        # capitulation: -2.5% over 4 bars ...
+FLUSH_RET24 = -0.050       # ... inside a -5.0% 24-bar slide
+MIN_WASHOUT_BREADTH = 3    # at least 3 of 7 symbols ret8 < 0 ...
+IDIO_RET8 = -0.050         # ... unless this symbol alone is -5% / 8 bars
+MAX_SIGMA = 0.060          # skip chaos tape unless the dip is extreme
+REENTRY_RET8 = -0.040      # after an exit, re-entry needs a deeper dip
+COOLDOWN_BARS = 6          # per-symbol pause after any exit
+STOP_COOLDOWN_BARS = 14    # longer pause after a stop-loss exit
+STABILIZE_RET1 = -0.012    # last bar not in freefall, unless extreme
+EXTREME_RET8 = -0.060      # extreme washout may skip stabilization
+# Regime sizing: in a broad persistent slide, dip seats shrink instead of
+# repeatedly catching the knife at exact cap.
+REGIME_RET24_SOFT = -0.050   # median ret24 below this: half-size seats
+REGIME_RET24_HARD = -0.100   # below this: third-size seats
+DD_SOFT = 0.06               # equity DD past this halves new seats
+DD_HARD = 0.10               # past this, seats shrink to a third
 
-SIZE_TOP = 0.20            # top-ranked entry: 20% of equity
-SIZE_OTHER = 0.18          # other entries: 18% of equity
-MAX_EXPOSURE = 0.60        # total exposure cap
-MAX_PER_SYMBOL = 0.20      # per-symbol cap
-MIN_BUY = 150 * MICRO
-MAX_IMPACT_BPS = 80
-# Tuning: buys already pass an impact check at <=80 bps, so cap buy
-# slippage tighter (90) to avoid paying up for momentum entries that
-# can simply be skipped; sells get more room (175) because a missed
-# stop/take-profit exit in fast tape costs far more than the extra
-# slippage on a position that is already being closed.
-BUY_SLIPPAGE_BPS = 90
-SELL_SLIPPAGE_BPS = 175
+# --- sizing: exact venue cap, fee/impact aware ---
+CAP_FRACTION = 0.99        # 99% of weight room leaves fee room
+IMPACT_TARGET_BPS = 60     # shrink size until impact is near this
+IMPACT_MAX_BPS = 150       # skip if impact stays above this at min size
+MIN_EDGE_RATIO = 8.0       # dislocation must dwarf round-trip cost
+ROUND_TRIP_BPS = 30        # fee + slippage proxy, both ways
+BUY_SLIPPAGE_BPS = 250     # next-open dip bounces gap through tight caps
+SELL_SLIPPAGE_BPS = 250
 
-TAKE_PROFIT = 0.10
-STOP_LOSS = -0.05
-TRAIL_ARM_PNL = 0.05       # trailing stop arms once peak pnl >= 5%
-TRAIL_DROP = 0.035         # exit 3.5% below peak close
-TIME_STOP_BARS = 36
-DD_LIMIT = 0.14            # equity drawdown > 14% from peak: flatten
-COOLDOWN_BARS = 10
+# --- exits: bank reversion, cut knives ---
+TAKE_PROFIT = 0.035
+STOP_LOSS = -0.050
+RECOVERY_PNL = 0.012       # bank once dislocation has healed ...
+RECOVERY_DISLOCATION = -0.005
+TRAIL_ARM_PNL = 0.025      # trailing bank arms at +2.5% peak pnl
+TRAIL_DROP = 0.018         # exit 1.8% below the peak close
+KNIFE_BARS = 8             # held this long, still falling: cut
+KNIFE_PNL = -0.020
+KNIFE_RET8 = -0.030
+TIME_STOP_BARS = 30
 
-ACTIVITY_MIN_BARS = 14
-ACTIVITY_MAX_ORDERS = 10
-ACTIVITY_GAP_BARS = 8
-ACTIVITY_BUY = 250 * MICRO
-ACTIVITY_MIN_RET12 = -0.03
-ACTIVITY_MAX_EXPOSURE = 0.30
+# --- trend sleeve: one small seat so uptrends are not sat out ---
+TREND_SIZE = 0.10
+TREND_MIN_BREADTH = 5      # at least 5 of 7 symbols ret12 > 0
+TREND_MIN_RET12 = 0.040
+TREND_TAKE_PROFIT = 0.050
+TREND_STOP_LOSS = -0.040
+TREND_TIME_STOP = 24
+
+# --- activity floor: clear the 8-trade guardrail in quiet tape ---
+ACTIVITY_MIN_BARS = 48
+ACTIVITY_MAX_ORDERS = 6
+ACTIVITY_GAP_BARS = 12
+ACTIVITY_SIZE = 0.15
+
+DD_LIMIT = 0.12            # equity drawdown > 12%: flatten + cool down
+DD_COOLDOWN_BARS = 12
 
 # --- module state (reset by reimport; fully deterministic) ---
 _history = {s: [] for s in SYMBOLS}      # closes, oldest first
-_last_t = {}                             # symbol -> last bar timestamp seen
-_entries = {}                            # symbol -> {seq, close, peak_close}
-_pending = {}                            # symbol -> {seq, close} intended entry
+_last_t = {}                             # symbol -> last bar timestamp
+_entries = {}                            # symbol -> entry tracking dict
+_pending = {}                            # symbol -> intended entry
+_cooldown_until = {}                     # symbol -> seq when re-entry opens
 _bars_seen = 0
 _orders_placed = 0
 _last_order_seq = -10 ** 9
 _peak_equity = 0
-_cooldown_until = -10 ** 9
+_dd_cooldown_until = -10 ** 9
 
 
 def _record(batch):
@@ -110,10 +140,22 @@ def _ema(sym, period):
     return value
 
 
+def _dislocation(sym):
+    """Close versus EMA24 (EMA12 on short history), or None."""
+    if not _history[sym]:
+        return None
+    ema = _ema(sym, 24)
+    if ema is None:
+        ema = _ema(sym, 12)
+    if ema is None or ema <= 0:
+        return None
+    return _history[sym][-1] / ema - 1.0
+
+
 def _sigma(sym):
     """Stdev of hourly log returns over the last 24 returns, or None."""
     hist = _history[sym][-25:]
-    if len(hist) < 9:  # need at least 8 returns to call it computable
+    if len(hist) < 9:
         return None
     rets = [math.log(hist[i] / hist[i - 1]) for i in range(1, len(hist))]
     mean = sum(rets) / len(rets)
@@ -131,42 +173,87 @@ def _position_value(state, sym):
         return int(getattr(holding, "cost", 0) or 0)
 
 
-def _exposure_value(state):
-    return sum(_position_value(state, s) for s in sorted(state.positions))
-
-
-def _buy_amount(state, sym, target, spent_this_bar, exposure_value):
-    """Clamp a desired buy by every cap; return micro-USDC or 0 to skip."""
-    equity = int(state.equity)
+def _buy_amount(state, sym, target, spent_this_bar):
+    """Clamp a desired buy by cap, cash and impact; 0 to skip."""
     amount = int(target)
-    # Per-symbol cap.
-    amount = min(amount, int(MAX_PER_SYMBOL * equity) - _position_value(state, sym))
-    # Total exposure cap.
-    amount = min(amount, int(MAX_EXPOSURE * equity) - exposure_value - spent_this_bar)
-    # Cash: keep a 2% buffer, net of buys already queued this bar.
-    amount = min(amount, int(0.98 * int(state.cash)) - spent_this_bar)
-    # Venue weight room.
     try:
         room = state.weight_room(sym)
     except Exception:
         room = None
     if room is not None:
-        amount = min(amount, int(room))
+        amount = min(amount, int(CAP_FRACTION * int(room)))
+    amount = min(amount, int(0.99 * int(state.cash)) - spent_this_bar)
     if amount < MIN_BUY:
         return 0
-    # Market-impact check on the final size.
+    # Impact-aware shrink: size down toward the target impact instead of
+    # paying whatever the pool charges at exact-cap size.
     try:
         impact = state.impact_bps(sym, amount)
     except Exception:
         impact = None
-    if impact is not None and int(impact) > MAX_IMPACT_BPS:
-        return 0
-    return amount
+    if impact is not None and int(impact) > IMPACT_TARGET_BPS:
+        shrunk = int(amount * IMPACT_TARGET_BPS / int(impact))
+        if shrunk >= MIN_BUY:
+            amount = shrunk
+            try:
+                impact = state.impact_bps(sym, amount)
+            except Exception:
+                impact = None
+        if impact is not None and int(impact) > IMPACT_MAX_BPS:
+            return 0
+    return amount if amount >= MIN_BUY else 0
+
+
+def _dip_signal(sym, washout_breadth, seq):
+    """Return a dip-depth score if sym is a causal washout buy, else None."""
+    ret8 = _ret(sym, 8)
+    if ret8 is None:
+        return None
+    disloc = _dislocation(sym)
+    if disloc is None:
+        return None
+    ret12 = _ret(sym, 12)
+    ret4 = _ret(sym, 4)
+    ret24 = _ret(sym, 24)
+    deep = (
+        ret8 <= DIP_RET8
+        and ret12 is not None
+        and ret12 <= DIP_RET12
+        and disloc <= DIP_DISLOCATION
+    )
+    flush = (
+        ret4 is not None
+        and ret4 <= FLUSH_RET4
+        and ret24 is not None
+        and ret24 <= FLUSH_RET24
+        and disloc <= DIP_DISLOCATION
+    )
+    if not (deep or flush):
+        return None
+    if washout_breadth < MIN_WASHOUT_BREADTH and ret8 > IDIO_RET8:
+        return None  # a lone mild dip in calm tape is not a washout
+    sigma = _sigma(sym)
+    if sigma is not None and sigma > MAX_SIGMA and ret8 > IDIO_RET8:
+        return None  # chaos tape: only extreme dips qualify
+    if seq < _cooldown_until.get(sym, -10 ** 9) and ret8 > REENTRY_RET8:
+        return None  # just exited here; demand a deeper dip to return
+    ret1 = _ret(sym, 1)
+    if (
+        ret1 is not None
+        and ret1 < STABILIZE_RET1
+        and ret8 > EXTREME_RET8
+    ):
+        return None  # still in freefall this bar; wait for stabilization
+    # Fee awareness: the dislocation we expect to harvest must dwarf the
+    # round-trip cost, or the trade is churn.
+    if -disloc * 10_000 < MIN_EDGE_RATIO * ROUND_TRIP_BPS:
+        return None
+    return 0.55 * (-ret8) + 0.45 * (-disloc)
 
 
 def _on_batch(state, batch):
     global _bars_seen, _orders_placed, _last_order_seq
-    global _peak_equity, _cooldown_until
+    global _peak_equity, _dd_cooldown_until
 
     _record(batch)
     if getattr(state, "warming_up", False):
@@ -178,15 +265,12 @@ def _on_batch(state, batch):
     if equity > _peak_equity:
         _peak_equity = equity
     drawdown = 1.0 - equity / _peak_equity if _peak_equity > 0 else 0.0
-
     positions = state.positions or {}
 
-    # Adopt entry tracking for positions we hold; drop tracking for
-    # positions that are gone. Pending buys carry the intended entry
-    # seq/close across the fill boundary.
+    # Adopt entry tracking for held positions; forget vanished ones.
     for sym in sorted(list(_pending)):
         if seq - _pending[sym]["seq"] > 2 and sym not in positions:
-            del _pending[sym]  # buy never filled; forget it
+            del _pending[sym]
     for sym in sorted(positions):
         close = _history[sym][-1] if _history[sym] else 0.0
         if sym not in _entries:
@@ -195,6 +279,7 @@ def _on_batch(state, batch):
                 "seq": pend["seq"] if pend else seq,
                 "close": pend["close"] if pend and pend["close"] > 0 else close,
                 "peak_close": close,
+                "kind": pend["kind"] if pend else "dip",
             }
         elif close > _entries[sym]["peak_close"]:
             _entries[sym]["peak_close"] = close
@@ -205,7 +290,7 @@ def _on_batch(state, batch):
     orders = []
     exited = set()
 
-    def sell(sym):
+    def sell(sym, pnl=0.0):
         holding = positions[sym]
         orders.append(
             {
@@ -216,23 +301,27 @@ def _on_batch(state, batch):
             }
         )
         exited.add(sym)
+        pause = STOP_COOLDOWN_BARS if pnl <= -0.04 else COOLDOWN_BARS
+        _cooldown_until[sym] = seq + pause
 
-    # --- equity drawdown circuit breaker: flatten + cooldown ---
-    dd_blocked = drawdown > DD_LIMIT
-    if dd_blocked and seq >= _cooldown_until:
+    def finish():
+        global _orders_placed, _last_order_seq
+        out = orders[:MAX_ORDERS_PER_BAR]
+        if out:
+            _orders_placed += len(out)
+            _last_order_seq = seq
+        return out
+
+    # --- equity drawdown brake: flatten + cool down ---
+    if drawdown > DD_LIMIT and seq >= _dd_cooldown_until:
         for sym in sorted(positions):
             sell(sym)
-        _cooldown_until = seq + COOLDOWN_BARS
-        # Reset the peak baseline so the strategy can re-enter after the
-        # cooldown instead of being blocked forever by the old peak.
-        _peak_equity = equity
-        dd_blocked = False
-        _orders_placed += len(orders)
-        if orders:
-            _last_order_seq = seq
-        return orders[:MAX_ORDERS_PER_BAR]
+        _dd_cooldown_until = seq + DD_COOLDOWN_BARS
+        _peak_equity = equity  # reset baseline; do not block forever
+        return finish()
+    in_dd_cooldown = seq < _dd_cooldown_until
 
-    # --- exits first ---
+    # --- exits first: bank reversion, cut knives ---
     for sym in sorted(positions):
         entry = _entries.get(sym)
         holding = positions[sym]
@@ -240,136 +329,163 @@ def _on_batch(state, batch):
         value = _position_value(state, sym)
         pnl = value / cost - 1.0 if cost > 0 else 0.0
         close = _history[sym][-1] if _history[sym] else 0.0
+        held_bars = seq - entry["seq"] if entry else 0
+        kind = entry["kind"] if entry else "dip"
         should_exit = False
-        if pnl >= TAKE_PROFIT or pnl <= STOP_LOSS:
-            should_exit = True
-        elif entry and entry["close"] > 0 and entry["peak_close"] > 0:
-            peak_pnl = entry["peak_close"] / entry["close"] - 1.0
-            if (
-                peak_pnl >= TRAIL_ARM_PNL
+        if kind == "trend":
+            if pnl >= TREND_TAKE_PROFIT or pnl <= TREND_STOP_LOSS:
+                should_exit = True
+            elif held_bars >= TREND_TIME_STOP:
+                should_exit = True
+        else:
+            disloc = _dislocation(sym)
+            ret8 = _ret(sym, 8)
+            if pnl >= TAKE_PROFIT or pnl <= STOP_LOSS:
+                should_exit = True
+            elif (
+                pnl >= RECOVERY_PNL
+                and disloc is not None
+                and disloc >= RECOVERY_DISLOCATION
+            ):
+                should_exit = True  # dislocation healed: bank it
+            elif (
+                entry
+                and entry["close"] > 0
+                and entry["peak_close"] / entry["close"] - 1.0 >= TRAIL_ARM_PNL
                 and close > 0
                 and close <= entry["peak_close"] * (1.0 - TRAIL_DROP)
             ):
+                should_exit = True  # trailing bank
+            elif (
+                held_bars >= KNIFE_BARS
+                and pnl <= KNIFE_PNL
+                and ret8 is not None
+                and ret8 <= KNIFE_RET8
+            ):
+                should_exit = True  # still falling: not a dip, a knife
+            elif held_bars >= TIME_STOP_BARS:
                 should_exit = True
-            elif seq - entry["seq"] >= TIME_STOP_BARS:
-                should_exit = True
-        elif entry and seq - entry["seq"] >= TIME_STOP_BARS:
-            should_exit = True
         if should_exit:
-            sell(sym)
+            sell(sym, pnl)
 
-    held_after_exits = [s for s in sorted(positions) if s not in exited]
-    exposure_value = sum(
-        _position_value(state, s) for s in held_after_exits
+    held = [s for s in sorted(positions) if s not in exited]
+    ret8_map = {s: _ret(s, 8) for s in SYMBOLS}
+    ret12_map = {s: _ret(s, 12) for s in SYMBOLS}
+    washout_breadth = sum(
+        1 for s in SYMBOLS if ret8_map[s] is not None and ret8_map[s] < 0
     )
-    exposure_frac = exposure_value / equity if equity > 0 else 0.0
-    in_cooldown = seq < _cooldown_until
-
-    # --- momentum ranking ---
-    ret12 = {s: _ret(s, 12) for s in SYMBOLS}
-    breadth = sum(1 for s in SYMBOLS if ret12[s] is not None and ret12[s] > 0)
-    ranked = []
-    for sym in SYMBOLS:
-        r12 = ret12[sym]
-        if r12 is None:
-            continue
-        r24 = _ret(sym, 24)
-        if r24 is None:
-            r24 = r12
-        ranked.append((-(0.6 * r12 + 0.4 * r24), sym, r12))
-    ranked.sort()  # score desc, symbol asc tie-break: deterministic
+    trend_breadth = sum(
+        1 for s in SYMBOLS if ret12_map[s] is not None and ret12_map[s] > 0
+    )
 
     buys = []
     spent = 0
-    if (
-        not in_cooldown
-        and not dd_blocked
-        and breadth >= MIN_BREADTH
-        and len(held_after_exits) < MAX_HELD
-    ):
-        for rank_idx, (_neg_score, sym, r12) in enumerate(ranked):
+
+    def try_buy(sym, target, kind):
+        nonlocal spent
+        amount = _buy_amount(state, sym, target, spent)
+        if amount <= 0:
+            return False
+        buys.append(
+            {
+                "side": "buy",
+                "symbol": sym,
+                "notional_quote_units": amount,
+                "max_slippage_bps": BUY_SLIPPAGE_BPS,
+            }
+        )
+        spent += amount
+        _pending[sym] = {
+            "seq": seq,
+            "close": _history[sym][-1] if _history[sym] else 0.0,
+            "kind": kind,
+        }
+        return True
+
+    # Regime scaler: shrink dip seats in a broad slide or after equity
+    # damage, so repeated knife-catching cannot compound at exact cap.
+    ret24_vals = sorted(
+        r for r in (_ret(s, 24) for s in SYMBOLS) if r is not None
+    )
+    median_ret24 = (
+        ret24_vals[len(ret24_vals) // 2] if ret24_vals else 0.0
+    )
+    seat_scale = 1.0
+    if median_ret24 <= REGIME_RET24_HARD or drawdown > DD_HARD:
+        seat_scale = 0.35
+    elif median_ret24 <= REGIME_RET24_SOFT or drawdown > DD_SOFT:
+        seat_scale = 0.5
+
+    # --- washout dip entries: deepest first, exact-cap seats ---
+    if not in_dd_cooldown and len(held) < MAX_SEATS:
+        scored = []
+        for sym in SYMBOLS:
+            if sym in positions or sym in exited or sym in _pending:
+                continue
+            score = _dip_signal(sym, washout_breadth, seq)
+            if score is not None:
+                scored.append((-score, sym))
+        scored.sort()  # deepest dip first, symbol tie-break
+        for _neg, sym in scored:
             if len(buys) >= MAX_BUYS_PER_BAR:
                 break
-            if len(held_after_exits) + len(buys) >= MAX_HELD:
+            if len(held) + len(buys) >= MAX_SEATS:
                 break
-            if sym in positions or sym in exited or sym in _pending:
-                continue  # no averaging down, no same-bar re-entry
-            if r12 <= MIN_RET12:
-                continue
-            close = _history[sym][-1]
-            ema = _ema(sym, 24)
-            if ema is None:
-                ema = _ema(sym, 12)
-            if ema is None or close <= ema:
-                continue
-            r3 = _ret(sym, 3)
-            if r3 is not None and r3 <= MAX_RET3_DROP:
-                continue
-            sigma = _sigma(sym)
-            if sigma is not None and sigma > MAX_SIGMA:
-                continue
-            target = (SIZE_TOP if rank_idx == 0 else SIZE_OTHER) * equity
-            amount = _buy_amount(state, sym, target, spent, exposure_value)
-            if amount <= 0:
-                continue
-            buys.append(
-                {
-                    "side": "buy",
-                    "symbol": sym,
-                    "notional_quote_units": amount,
-                    "max_slippage_bps": BUY_SLIPPAGE_BPS,
-                }
-            )
-            spent += amount
-            _pending[sym] = {"seq": seq, "close": close}
+            # Exact-cap target: the whole weight room for this symbol.
+            try:
+                room = int(state.weight_room(sym))
+            except Exception:
+                room = int(0.25 * equity)
+            try_buy(sym, int(room * seat_scale), "dip")
 
-    # --- activity floor: keep the ledger turning over in quiet tape ---
-    # Reserve one held slot for a real momentum entry: verified in a
-    # flat-market replay that $250 activity buys otherwise fill all
-    # MAX_HELD slots with zero-momentum names, blocking a 20% top-ranked
-    # entry until a time stop frees a slot 36 bars later.
+    # --- trend sleeve: one small seat on strong breadth, no dip seat ---
+    trend_held = any(
+        (_entries.get(s) or {}).get("kind") == "trend" for s in held
+    )
+    if (
+        not buys
+        and not trend_held
+        and not in_dd_cooldown
+        and trend_breadth >= TREND_MIN_BREADTH
+        and len(held) < MAX_SEATS
+    ):
+        leaders = [
+            (-ret12_map[s], s)
+            for s in SYMBOLS
+            if ret12_map[s] is not None
+            and ret12_map[s] > TREND_MIN_RET12
+            and s not in positions
+            and s not in exited
+            and s not in _pending
+            and (_dislocation(s) or 0.0) > 0
+        ]
+        leaders.sort()
+        if leaders:
+            try_buy(leaders[0][1], int(TREND_SIZE * equity), "trend")
+
+    # --- activity floor: quiet tape still has to clear 8 trades ---
     if (
         not buys
         and _bars_seen >= ACTIVITY_MIN_BARS
         and _orders_placed + len(orders) < ACTIVITY_MAX_ORDERS
-        and exposure_frac < ACTIVITY_MAX_EXPOSURE
-        and not in_cooldown
-        and not dd_blocked
         and seq - _last_order_seq >= ACTIVITY_GAP_BARS
-        and len(held_after_exits) < MAX_HELD - 1
+        and not in_dd_cooldown
+        and len(held) < MAX_SEATS - 1
     ):
         candidates = [
-            (r12, sym)
-            for sym in SYMBOLS
-            for r12 in [ret12[sym]]
-            if r12 is not None
-            and r12 > ACTIVITY_MIN_RET12
-            and sym not in positions
-            and sym not in exited
-            and sym not in _pending
+            (ret12_map[s], s)
+            for s in SYMBOLS
+            if ret12_map[s] is not None
+            and s not in positions
+            and s not in exited
+            and s not in _pending
         ]
-        candidates.sort(key=lambda x: (-x[0], x[1]))
-        for _r12, sym in candidates:
-            amount = _buy_amount(state, sym, ACTIVITY_BUY, 0, exposure_value)
-            if amount <= 0:
-                continue
-            buys.append(
-                {
-                    "side": "buy",
-                    "symbol": sym,
-                    "notional_quote_units": amount,
-                    "max_slippage_bps": BUY_SLIPPAGE_BPS,
-                }
-            )
-            _pending[sym] = {"seq": seq, "close": _history[sym][-1]}
-            break
+        candidates.sort()  # deepest 12-bar dip first
+        for _r12, sym in candidates[:2]:
+            try_buy(sym, int(ACTIVITY_SIZE * equity), "dip")
 
     orders.extend(buys)
-    orders = orders[:MAX_ORDERS_PER_BAR]
-    if orders:
-        _orders_placed += len(orders)
-        _last_order_seq = seq
-    return orders
+    return finish()
 
 
 def on_batch(state, batch):
